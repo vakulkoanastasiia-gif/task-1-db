@@ -1,0 +1,135 @@
+-- ПРАЦЮЄМО В СХЕМІ simple_shop
+CREATE SCHEMA IF NOT EXISTS simple_shop;
+SET search_path = simple_shop, public;
+
+-- 1) Таблиці (якщо ще не створені)
+CREATE TABLE IF NOT EXISTS customer (
+  customer_id BIGSERIAL PRIMARY KEY,
+  full_name   TEXT NOT NULL,
+  email       TEXT NOT NULL UNIQUE
+);
+
+CREATE TABLE IF NOT EXISTS product (
+  product_id  BIGSERIAL PRIMARY KEY,
+  name        TEXT NOT NULL,
+  price_cents INTEGER NOT NULL CHECK (price_cents >= 0)
+);
+
+CREATE TABLE IF NOT EXISTS "order" (
+  order_id    BIGSERIAL PRIMARY KEY,
+  customer_id BIGINT NOT NULL REFERENCES customer(customer_id) ON DELETE CASCADE,
+  created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS order_item (
+  order_item_id BIGSERIAL PRIMARY KEY,
+  order_id      BIGINT NOT NULL REFERENCES "order"(order_id) ON DELETE CASCADE,
+  product_id    BIGINT NOT NULL REFERENCES product(product_id) ON DELETE RESTRICT,
+  qty           INTEGER NOT NULL CHECK (qty > 0),
+  price_cents   INTEGER NOT NULL CHECK (price_cents >= 0),
+  UNIQUE (order_id, product_id)
+);
+
+-- 2) Наповнення: клієнти та товари
+INSERT INTO customer (full_name, email) VALUES
+ ('Іван Петренко',  'ivan.petrenko@example.com'),
+ ('Олена Шевченко', 'olena.shevchenko@example.com'),
+ ('Марія Коваль',   'maria.koval@example.com')
+ON CONFLICT (email) DO NOTHING;
+
+INSERT INTO product (name, price_cents) VALUES
+ ('Навушники Acme A1',   199900),
+ ('Смартфон Globex G10', 899900),
+ ('Книга "PostgreSQL"',   29900),
+ ('Футболка Basic',        49900),
+ ('Рюкзак City 20L',       99900),
+ ('Павербанк 10k',         59900)
+ON CONFLICT DO NOTHING;
+
+-- 3) Замовлення + позиції (без масивів/unnest, з групуванням order_key)
+WITH
+wanted_items(email, order_key, product_name, qty) AS (
+  VALUES
+    -- Order #1: Іван
+    ('ivan.petrenko@example.com', 1, 'Навушники Acme A1',   1),
+    ('ivan.petrenko@example.com', 1, 'Книга "PostgreSQL"',  2),
+
+    -- Order #2: Олена
+    ('olena.shevchenko@example.com', 1, 'Смартфон Globex G10', 1),
+
+    -- Order #3: Марія
+    ('maria.koval@example.com', 1, 'Футболка Basic',   1),
+    ('maria.koval@example.com', 1, 'Рюкзак City 20L',  1),
+    ('maria.koval@example.com', 1, 'Павербанк 10k',    1),
+
+    -- Order #4: Іван (друге замовлення)
+    ('ivan.petrenko@example.com', 2, 'Павербанк 10k',  2)
+),
+-- створюємо по ОДНОМУ замовленню на кожну пару (email, order_key)
+created_orders AS (
+  INSERT INTO "order"(customer_id)
+  SELECT DISTINCT c.customer_id
+  FROM wanted_items wi
+  JOIN customer c ON lower(c.email)=lower(wi.email)
+  -- один запис на пару (email, order_key):
+  GROUP BY c.customer_id, wi.email, wi.order_key
+  RETURNING order_id, customer_id, created_at
+),
+-- мапа (email, order_key) -> order_id (беремо щойно створені)
+orders_map AS (
+  SELECT
+    o.order_id,
+    lower(c.email) AS email_lower,
+    -- NUMERIC RANK для узгодження порядку створення з order_key:
+    ROW_NUMBER() OVER (PARTITION BY c.email ORDER BY o.created_at) AS rn
+  FROM created_orders o
+  JOIN customer c USING (customer_id)
+),
+-- теж ранжуємо потрібні групи користувача, щоб звести (email, order_key) до rn
+wanted_groups AS (
+  SELECT lower(email) AS email_lower,
+         order_key,
+         DENSE_RANK() OVER (PARTITION BY lower(email) ORDER BY order_key) AS rn
+  FROM (SELECT DISTINCT email, order_key FROM wanted_items) g
+),
+-- вставка позицій у правильні замовлення
+ins_items AS (
+  INSERT INTO order_item(order_id, product_id, qty, price_cents)
+  SELECT om.order_id, p.product_id, wi.qty, p.price_cents
+  FROM wanted_items wi
+  JOIN wanted_groups wg
+    ON wg.email_lower = lower(wi.email) AND wg.order_key = wi.order_key
+  JOIN orders_map om
+    ON om.email_lower = wg.email_lower AND om.rn = wg.rn
+  JOIN product p ON p.name = wi.product_name
+  ON CONFLICT (order_id, product_id) DO NOTHING
+  RETURNING order_id
+)
+SELECT
+  (SELECT COUNT(*) FROM (SELECT DISTINCT customer_id, created_at FROM created_orders) x) AS orders_created,
+  (SELECT COUNT(*) FROM ins_items) AS items_added;
+
+-- 4) Контрольні вибірки
+-- Останні замовлення з клієнтами
+SELECT o.order_id, c.full_name, c.email, o.created_at
+FROM "order" o
+JOIN customer c ON c.customer_id = o.customer_id
+ORDER BY o.order_id DESC;
+
+-- Позиції замовлень з товарами
+SELECT oi.order_id, p.name AS product, oi.qty, oi.price_cents, (oi.qty*oi.price_cents) AS line_total
+FROM order_item oi
+JOIN product p ON p.product_id = oi.product_id
+ORDER BY oi.order_id, p.name;
+
+-- Підсумки по замовленнях
+SELECT
+  o.order_id,
+  c.full_name,
+  SUM(oi.qty*oi.price_cents) AS order_total_cents,
+  COUNT(*)                   AS lines
+FROM "order" o
+JOIN customer c ON c.customer_id=o.customer_id
+JOIN order_item oi ON oi.order_id=o.order_id
+GROUP BY o.order_id, c.full_name
+ORDER BY o.order_id;
